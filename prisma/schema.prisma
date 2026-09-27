@@ -1,0 +1,181 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String       @id @default(cuid())
+  email        String       @unique
+  passwordHash String
+  name         String
+  memberships  Membership[]
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+}
+
+model Workspace {
+  id           String          @id @default(cuid())
+  name         String
+  memberships  Membership[]
+  leads        Lead[]
+  statuses     LeadStatus[]
+  portfolio    PortfolioWork[]
+  templates    EmailTemplate[]
+  searches     SearchRun[]
+  events       ActivityEvent[]
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+}
+
+model Membership {
+  id          String    @id @default(cuid())
+  userId      String
+  workspaceId String
+  role        String    @default("owner")
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdAt   DateTime  @default(now())
+
+  @@unique([userId, workspaceId])
+  @@index([workspaceId])
+}
+
+model LeadStatus {
+  id          String    @id @default(cuid())
+  workspaceId String
+  name        String
+  color       String    @default("#7B8875")
+  position    Int       @default(0)
+  isDefault   Boolean   @default(false)
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  leads       Lead[]
+  createdAt   DateTime  @default(now())
+
+  @@unique([workspaceId, name])
+  @@index([workspaceId, position])
+}
+
+model Lead {
+  id              String           @id @default(cuid())
+  workspaceId     String
+  placeId         String?
+  name            String
+  category        String?
+  domain          String?
+  email           String?
+  emailSource     String?
+  website         String?
+  phone           String?
+  address         String?
+  latitude        Float?
+  longitude       Float?
+  distanceMeters  Int?
+  statusId        String
+  templateSubject String?
+  templateBody    String?
+  notes           String?
+  workspace       Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  status          LeadStatus       @relation(fields: [statusId], references: [id])
+  portfolioLinks  LeadPortfolio[]
+  events          ActivityEvent[]
+  deliveries      EmailDelivery[]
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  @@unique([workspaceId, placeId])
+  @@index([workspaceId, statusId])
+  @@index([workspaceId, email])
+  @@index([workspaceId, createdAt])
+}
+
+model PortfolioWork {
+  id          String          @id @default(cuid())
+  workspaceId String
+  title       String
+  url         String
+  description String?
+  position    Int             @default(0)
+  workspace   Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  leads       LeadPortfolio[]
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  @@index([workspaceId, position])
+}
+
+model LeadPortfolio {
+  leadId      String
+  portfolioId String
+  lead        Lead          @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  portfolio   PortfolioWork @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+
+  @@id([leadId, portfolioId])
+}
+
+model EmailTemplate {
+  id          String    @id @default(cuid())
+  workspaceId String
+  name        String
+  subject     String
+  body        String    @db.Text
+  isDefault   Boolean   @default(false)
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([workspaceId])
+}
+
+model SearchRun {
+  id           String    @id @default(cuid())
+  workspaceId  String
+  query        String
+  centerName   String
+  latitude     Float
+  longitude    Float
+  radiusMeters Int       @default(10000)
+  resultsCount Int       @default(0)
+  metadata     Json      @default("{}")
+  workspace    Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdAt    DateTime  @default(now())
+
+  @@index([workspaceId, createdAt])
+}
+
+model ActivityEvent {
+  id          String    @id @default(cuid())
+  workspaceId String
+  leadId      String?
+  actorId     String?
+  eventType   String
+  metadata    Json      @default("{}")
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  lead        Lead?     @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  createdAt   DateTime  @default(now())
+
+  @@index([workspaceId, createdAt])
+  @@index([leadId, createdAt])
+  @@index([eventType])
+}
+
+model EmailDelivery {
+  id         String   @id @default(cuid())
+  leadId     String
+  to         String
+  subject    String
+  body       String   @db.Text
+  provider   String?
+  providerId String?
+  status     String   @default("queued")
+  error      String?
+  metadata   Json     @default("{}")
+  lead       Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  createdAt  DateTime @default(now())
+
+  @@index([leadId, createdAt])
+  @@index([status, createdAt])
+}
