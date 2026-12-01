@@ -1,3 +1,5 @@
+import { logger, serializeError } from './logger.js';
+
 export type PlaceResult = {
   placeId: string;
   name: string;
@@ -12,14 +14,37 @@ export type PlaceResult = {
   distanceMeters: number;
 };
 
-type OsmElement = {
-  type: string;
-  id: number;
-  lat?: number;
-  lon?: number;
-  center?: { lat: number; lon: number };
-  tags?: Record<string, string>;
+type FoursquarePlace = {
+  fsq_place_id?: string;
+  name?: string;
+  categories?: Array<{ name?: string }>;
+  location?: {
+    address?: string;
+    formatted_address?: string;
+    locality?: string;
+    region?: string;
+    postcode?: string;
+    country?: string;
+  };
+  latitude?: number;
+  longitude?: number;
+  distance?: number;
+  website?: string;
+  email?: string;
+  tel?: string;
 };
+
+type PlacesProviderErrorCode =
+  | 'PLACES_PROVIDER_NOT_CONFIGURED'
+  | 'PLACES_PROVIDER_AUTH_FAILED'
+  | 'PLACES_PROVIDER_UNAVAILABLE';
+
+export class PlacesProviderError extends Error {
+  constructor(readonly code: PlacesProviderErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'PlacesProviderError';
+  }
+}
 
 const headers = { 'User-Agent': 'LeadDesk/1.0 (personal business prospecting tool)' };
 const suggestionCache = new Map<string, { expiresAt: number; places: ReturnType<typeof mapSuggestions> }>();
@@ -61,38 +86,133 @@ function waitForGeocoderSlot() {
   return request;
 }
 
-export async function findBusinesses(latitude: number, longitude: number, radiusMeters: number): Promise<PlaceResult[]> {
-  const query = `[out:json][timeout:25];(nwr(around:${radiusMeters},${latitude},${longitude})[name][~"^(shop|amenity|office|craft|tourism|leisure)$"~"."];);out center tags 60;`;
-  const response = await fetch('https://overpass-api.de/api/interpreter', {
-    method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ data: query }),
-    signal: AbortSignal.timeout(30000),
+export async function findBusinesses(
+  latitude: number,
+  longitude: number,
+  radiusMeters: number,
+  requestId = 'unknown',
+): Promise<PlaceResult[]> {
+  const apiKey = process.env.FOURSQUARE_API_KEY;
+  if (!apiKey) {
+    throw new PlacesProviderError(
+      'PLACES_PROVIDER_NOT_CONFIGURED',
+      'Set FOURSQUARE_API_KEY in backend/.env to enable business search.',
+    );
+  }
+
+  const url = new URL('https://places-api.foursquare.com/places/search');
+  url.search = new URLSearchParams({
+    ll: `${latitude},${longitude}`,
+    radius: String(radiusMeters),
+    limit: '50',
+    fields: 'fsq_place_id,name,categories,location,latitude,longitude,distance,website,email,tel',
+  }).toString();
+
+  const startedAt = Date.now();
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      headers: {
+        ...headers,
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+        'X-Places-Api-Version': '2025-06-17',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (error) {
+    logger.error('places.provider_request_failed', {
+      requestId,
+      provider: 'foursquare',
+      durationMs: Date.now() - startedAt,
+      error: serializeError(error),
+    });
+    throw new PlacesProviderError(
+      'PLACES_PROVIDER_UNAVAILABLE',
+      'Business search provider is temporarily unavailable. Please try again shortly.',
+      { cause: error },
+    );
+  }
+
+  if (!response.ok) {
+    const code = response.status === 401 || response.status === 403
+      ? 'PLACES_PROVIDER_AUTH_FAILED'
+      : 'PLACES_PROVIDER_UNAVAILABLE';
+    logger.error('places.provider_request_failed', {
+      requestId,
+      provider: 'foursquare',
+      status: response.status,
+      providerRequestId: response.headers.get('x-request-id'),
+      durationMs: Date.now() - startedAt,
+    });
+    throw new PlacesProviderError(
+      code,
+      code === 'PLACES_PROVIDER_AUTH_FAILED'
+        ? 'Foursquare rejected the API key. Check FOURSQUARE_API_KEY in backend/.env.'
+        : 'Business search provider is temporarily unavailable. Please try again shortly.',
+    );
+  }
+
+  let data: { results?: FoursquarePlace[] };
+  try {
+    data = (await response.json()) as { results?: FoursquarePlace[] };
+  } catch (error) {
+    logger.error('places.provider_response_invalid', {
+      requestId,
+      provider: 'foursquare',
+      status: response.status,
+      durationMs: Date.now() - startedAt,
+      error: serializeError(error),
+    });
+    throw new PlacesProviderError(
+      'PLACES_PROVIDER_UNAVAILABLE',
+      'Business search provider returned an invalid response. Please try again shortly.',
+      { cause: error },
+    );
+  }
+  const providerResults = Array.isArray(data.results) ? data.results : [];
+  logger.info('places.provider_request', {
+    requestId,
+    provider: 'foursquare',
+    status: response.status,
+    durationMs: Date.now() - startedAt,
+    resultCount: providerResults.length,
   });
-  if (!response.ok) throw new Error('Business search is temporarily unavailable. Please try again shortly.');
-  const data = (await response.json()) as { elements: OsmElement[] };
 
-  return data.elements.flatMap((element) => {
-    const tags = element.tags ?? {};
-    const point = element.center ?? (element.lat !== undefined && element.lon !== undefined
-      ? { lat: element.lat, lon: element.lon }
-      : null);
-    if (!point || !tags.name) return [];
-
-    const website = tags.website ?? tags['contact:website'] ?? null;
-    const email = tags.email ?? tags['contact:email'] ?? null;
+  return providerResults.flatMap((place) => {
+    if (
+      typeof place.latitude !== 'number'
+      || typeof place.longitude !== 'number'
+      || !place.fsq_place_id
+      || !place.name
+    ) return [];
+    const location = place.location;
+    const address = location?.formatted_address ?? (
+      [
+        location?.address,
+        location?.locality,
+        location?.region,
+        location?.postcode,
+        location?.country,
+      ].filter(Boolean).join(', ')
+      || null
+    );
+    const website = place.website ?? null;
+    const distanceMeters = typeof place.distance === 'number'
+      ? place.distance
+      : Math.round(distance(latitude, longitude, place.latitude, place.longitude));
     return [{
-      placeId: `${element.type}/${element.id}`,
-      name: tags.name,
-      category: tags.shop ?? tags.amenity ?? tags.office ?? tags.craft ?? tags.tourism ?? tags.leisure ?? null,
+      placeId: place.fsq_place_id,
+      name: place.name,
+      category: place.categories?.[0]?.name ?? null,
       website,
       domain: website ? hostname(website) : null,
-      email,
-      phone: tags.phone ?? tags['contact:phone'] ?? null,
-      address: formatAddress(tags),
-      latitude: point.lat,
-      longitude: point.lon,
-      distanceMeters: Math.round(distance(latitude, longitude, point.lat, point.lon)),
+      email: place.email ?? null,
+      phone: place.tel ?? null,
+      address,
+      latitude: place.latitude,
+      longitude: place.longitude,
+      distanceMeters,
     }];
   }).sort((left, right) => left.distanceMeters - right.distanceMeters);
 }
@@ -103,11 +223,6 @@ function hostname(value: string) {
   } catch {
     return value;
   }
-}
-
-function formatAddress(tags: Record<string, string>) {
-  const street = [tags['addr:housenumber'], tags['addr:street']].filter(Boolean).join(' ');
-  return [street, tags['addr:city'] ?? tags['addr:town'], tags['addr:postcode']].filter(Boolean).join(', ') || null;
 }
 
 function distance(lat1: number, lon1: number, lat2: number, lon2: number) {
